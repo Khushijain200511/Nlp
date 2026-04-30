@@ -32,7 +32,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from .integrations.accelerate import get_device, offload_weight
-from .integrations.tensor_parallel import ALL_PARALLEL_STYLES
 from .utils import is_env_variable_true
 from .utils.loading_report import LoadStateDictInfo
 from .utils.logging import get_logger, tqdm
@@ -41,9 +40,12 @@ from .utils.logging import get_logger, tqdm
 _torch_distributed_available = torch.distributed.is_available()
 
 if TYPE_CHECKING:
-    from .integrations.tensor_parallel import TensorParallelLayer
     from .modeling_utils import LoadStateDictConfig, PreTrainedModel
     from .quantizers import HfQuantizer
+elif _torch_distributed_available:
+    from torch.distributed.tensor import DTensor
+    from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+    from torch.distributed.tensor.placement_types import Shard
 
 
 logger = get_logger(__name__)
@@ -79,6 +81,21 @@ def build_glob_alternation(
 
     alternation = re.compile("|".join(branches))
     return alternation, src_group_to_glob, tgt_group_to_glob
+
+
+def resolve_target_wildcards(source_pattern: str, target_pattern: str, source_key: str) -> str:
+    if "*" not in target_pattern or "*" not in source_pattern:
+        return target_pattern
+
+    wildcard_regex = re.escape(source_pattern).replace(r"\*", r"(.*?)")
+    match = re.fullmatch(wildcard_regex, source_key)
+    if match is None:
+        return target_pattern
+
+    resolved_target = target_pattern
+    for wildcard_value in match.groups():
+        resolved_target = resolved_target.replace("*", wildcard_value, 1)
+    return resolved_target
 
 
 class ConversionOps:
@@ -316,7 +333,7 @@ class PermuteForRope(ConversionOps):
 
     def _apply(self, tensor: torch.Tensor) -> torch.Tensor:
         dim1, dim2 = tensor.shape
-        n_heads = self.config.getattr("num_attention_heads", 1)
+        n_heads = getattr(self.config, "num_attention_heads", 1)
 
         tensor = tensor.view(n_heads, dim1 // n_heads // 2, 2, dim2)
         tensor = tensor.transpose(1, 2).reshape(dim1, dim2)
@@ -332,11 +349,10 @@ class PermuteForRope(ConversionOps):
         **kwargs,
     ) -> dict[str, list[torch.Tensor]]:
         self.config = config
-        output: dict[str, list[torch.Tensor]] = {}
+        output = {}
         for key, tensors in input_dict.items():
-            if len(tensors) != 1:
-                raise ValueError("PermuteForRope expects a single tensor per key.")
-            output[key] = [self._apply(tensors[0])]
+            tensor = tensors[0] if isinstance(tensors, list) else tensors
+            output[key] = self._apply(tensor)
         return output
 
 
@@ -519,15 +535,10 @@ class WeightTransform:
     target_patterns: str | list[str] = field(init=True)
     compiled_sources: re.Pattern = field(init=False)
 
-    distributed_operation: TensorParallelLayer | None = None
     quantization_operation: ConversionOps | None = None
 
     collected_tensors: dict[str, list[Future]] = field(default_factory=lambda: defaultdict(list), init=False)
     layer_targets: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set), init=False)
-
-    # Those are needed to be able to reverse correctly the transform, as the patterns may be processed
-    _original_source_patterns: list[str] = field(init=False)
-    _original_target_patterns: list[str] = field(init=False)
 
     def __setattr__(self, name, value):
         if name in ("source_patterns", "target_patterns"):
@@ -545,13 +556,10 @@ class WeightTransform:
         # when instantiating the reverse mapping (i.e. the targets become sources, and sources become targets)
         # The issues lie in the sources usually, so here we need to check the targets for the reversed mapping
 
-        # We need to copy the exact original patterns to later reverse (before processing may change them)
-        self._original_source_patterns = self.source_patterns.copy()
-        self._original_target_patterns = self.target_patterns.copy()
-
         # Process target_patterns: detect capturing groups and replace with \1
         # Store the original capturing group patterns for reverse mapping
         target_capturing_groups: list[str] = []
+        unprocess_targets = self.target_patterns.copy()
         for i, pattern in enumerate(self.target_patterns):
             self.target_patterns[i], captured_group = process_target_pattern(pattern)
             if captured_group is not None:
@@ -580,7 +588,7 @@ class WeightTransform:
                 pattern = pattern.replace(r"\1", unique_capturing_group, 1)
             # Potentially process a bit more for consistency - only if they are consistent pairs, i.e. the length is the same
             if len(self.source_patterns) == len(self.target_patterns):
-                pattern = process_source_pattern(pattern, self._original_target_patterns[i])
+                pattern = process_source_pattern(pattern, unprocess_targets[i])
             self.source_patterns[i] = pattern
 
         # Construct the regex we will use to rename keys from the sources to the targets
@@ -612,13 +620,14 @@ class WeightTransform:
         source_pattern_that_matched = self.source_patterns[int(matching_group_name[1:])]
         # If we matched, we always replace with the first target pattern, in case we have several (one to many transform)
         replacement = self.target_patterns[0]
+        replacement = resolve_target_wildcards(source_pattern_that_matched, replacement, source_key)
         # Allow capturing groups in patterns, i.e. to add a prefix to all keys (e.g. timm_wrapper, sam3)
         if r"\1" in replacement:
             # The index of the internal group we need to replace is the index of the matched named group as it comes
             # inside that matched named group
             replaced_group_idx = self.compiled_sources.groupindex[matching_group_name] + 1
             replacement = replacement.replace(r"\1", match_object.group(replaced_group_idx))
-        renamed_key = source_key.replace(match_object.group(0), replacement, 1)
+        renamed_key = source_key.replace(match_object.group(0), replacement)
         return renamed_key, source_pattern_that_matched
 
     def reverse_transform(self) -> WeightTransform:
@@ -634,7 +643,7 @@ class WeightTransform:
             kwargs["operations"] = [op.reverse_op for op in self.operations[::-1]]
 
         reverse_transform = self.__class__(
-            source_patterns=self._original_target_patterns, target_patterns=self._original_source_patterns, **kwargs
+            source_patterns=self.target_patterns, target_patterns=self.source_patterns, **kwargs
         )
 
         return reverse_transform
@@ -659,7 +668,7 @@ class WeightTransform:
                 tensors = [future.result() for future in tensors if future.result() is not None]
             # Sync loading
             elif callable(tensors[0]):
-                tensors = [func() for func in tensors]
+                tensors = [tensor for func in tensors if (tensor := func()) is not None]
             # Add them to the new dictionary
             collected_tensors[key] = tensors
 
@@ -766,18 +775,41 @@ class WeightConverter(WeightTransform):
             pass
 
         if hf_quantizer is not None and self.quantization_operation is not None:
-            with log_conversion_errors(
-                layer_name, loading_info, (len(collected_tensors), layer_name), self.quantization_operation
-            ):
-                collected_tensors = self.quantization_operation.convert(
-                    collected_tensors,
-                    source_patterns=self.source_patterns,
-                    target_patterns=self.target_patterns,
-                    full_layer_name=layer_name,
-                    config=config,
-                    model=model,
-                    missing_keys=loading_info.missing_keys if loading_info else None,
-                )
+            if len(collected_tensors) > 1 and model is not None:
+                quantized_tensors = {}
+                for target_key, tensor in collected_tensors.items():
+                    if not hf_quantizer.param_needs_quantization(model, target_key):
+                        quantized_tensors[target_key] = tensor
+                        continue
+                    quantize_input = tensor if isinstance(tensor, list) else [tensor]
+                    with log_conversion_errors(
+                        target_key, loading_info, (len(quantize_input), target_key), self.quantization_operation
+                    ):
+                        quantized_tensors.update(
+                            self.quantization_operation.convert(
+                                {target_key: quantize_input},
+                                source_patterns=self.source_patterns,
+                                target_patterns=[target_key],
+                                full_layer_name=target_key,
+                                config=config,
+                                model=model,
+                                missing_keys=loading_info.missing_keys if loading_info else None,
+                            )
+                        )
+                collected_tensors = quantized_tensors
+            else:
+                with log_conversion_errors(
+                    layer_name, loading_info, (len(collected_tensors), layer_name), self.quantization_operation
+                ):
+                    collected_tensors = self.quantization_operation.convert(
+                        collected_tensors,
+                        source_patterns=self.source_patterns,
+                        target_patterns=self.target_patterns,
+                        full_layer_name=layer_name,
+                        config=config,
+                        model=model,
+                        missing_keys=loading_info.missing_keys if loading_info else None,
+                    )
         return collected_tensors
 
 
@@ -800,36 +832,292 @@ def spawn_materialize(
     tensor: torch.Tensor,
     device=None,
     dtype=None,
+    sharding_op: DtensorShardOperation | None = None,
+    tensor_idx: int | None = None,
 ) -> Future | Callable:
-    """Materialize a tensor from file asynchronously if `thread_pool` is provided, or return a Callable that will
-    load the tensor synchronously when called."""
+    """Materialize (and optionally shard) a tensor, asynchronously if a thread pool is provided.
+
+    When ``sharding_op`` is given the tensor is sharded according to the DTensor
+    placement strategy; otherwise it is simply copied to *device*/*dtype*.
+    Without a thread pool a deferred callable is returned instead of a Future.
+    """
 
     def _job():
+        if sharding_op is not None:
+            return sharding_op.shard_tensor(tensor, tensor_idx=tensor_idx, device=device, dtype=dtype)
         return _materialize_copy(tensor, device, dtype)
 
     if thread_pool is not None:
         return thread_pool.submit(_job)
-    else:
-        # Return the Callable here, not the Tensor itself, so we actually delay loading to avoid saturating cpu
-        # memory during Conversion
-        return _job
+    # Return the Callable here, not the Tensor itself, so we actually delay loading
+    # to avoid saturating cpu memory during Conversion
+    return _job
 
 
-def spawn_tp_materialize(
-    thread_pool: ThreadPoolExecutor | None, tensor: torch.Tensor, sharding_method, tensor_idx, device=None, dtype=None
-) -> Future | Callable:
-    """Materialize and shard a tensor (according to the TP-plan) from file asynchronously if `thread_pool` is provided, or
-    return a Callable that will load the tensor synchronously when called."""
+class DtensorShardOperation:
+    """Read only this rank's local shard out of a checkpoint tensor.
+    We first need to classify the source tensor (checkpoint tensor) relative to
+    the destination `param` (the Dtensor sharded parameter we are loading into).
+    This decides how we must slice it before writing into the local
+    DTensor shard.
 
-    def _job():
-        return sharding_method.shard_tensor(tensor, tensor_idx=tensor_idx, device=device, dtype=dtype)
+    (a) Full weight — source.ndim == param.ndim
+        The checkpoint tensor has the same rank as the model param.
+        Example: param = (8, 8), source = (8, 8).
+        → Apply placements directly via the generic interval loop.
 
-    if thread_pool is not None:
-        return thread_pool.submit(_job)
-    else:
-        # Return the Callable here, not the Tensor itself, so we actually delay loading to avoid saturating cpu
-        # memory during Conversion
-        return _job
+    (b) One expert — source.ndim == param.ndim - 1
+        MoE models stack experts along a leading axis (E, ...) in the
+        model, but checkpoints store each expert in its own file
+        (e.g. `experts.2.w1.weight`). The source is missing that
+        leading expert axis; `tensor_idx` names which expert it is.
+        Example: param = (E=4, H=8, I=4), source = (H=8, I=4),
+                    tensor_idx = 2.
+        → If Shard(0) (the expert axis) is in placements, first decide
+            whether this rank owns expert `tensor_idx`:
+            - not owned: return None (file belongs to other ranks);
+            - owned:     drop Shard(0) from placements and fall through
+                            to the generic loop for the remaining inner
+                            dims (e.g. Shard(1) on H).
+
+    (c) One half of a pack — source smaller than param on the packed axis
+        Some params are built by concatenating two checkpoint tensors
+        (gate+up → gate_up, Q+K+V → qkv). Each half is loaded on its own,
+        so source is smaller than param on that axis.
+        Example: param = (2H, D), source = (H, D) for just `w1`.
+        → _StridedShard can't stride a pack that doesn't exist yet, so on
+            the packed axis it falls back to a plain contiguous cut. The
+            WeightConverter concatenates the halves afterwards.
+
+    (b) + (c) co-occurring
+        MoE checkpoint that is both per-expert and pre-pack (e.g.
+        `experts.2.w1.weight`). Resolve the expert axis first (b); the
+        generic loop then handles the remaining dims with (c) behavior.
+    """
+
+    def __init__(self, param: DTensor):
+        self.device_mesh = param.device_mesh
+        self.placements = tuple(param.placements)
+        self.param_shape = tuple(param.shape)
+        self.param_ndim = param.ndim
+        local_shape, _ = compute_local_shape_and_global_offset(param.shape, self.device_mesh, self.placements)
+        self.local_shape = tuple(local_shape)
+
+    def shard_tensor(
+        self, source: torch.Tensor, tensor_idx: int | None = None, device=None, dtype=None
+    ) -> torch.Tensor | None:
+        source_shape = list(source.shape) if isinstance(source, torch.Tensor) else source.get_shape()
+
+        source_missing_leading_axis = self.param_ndim > len(source_shape)
+
+        # Collect placements that actually split a dim.
+        # _StridedShard.is_shard() returns False in PyTorch, so also accept
+        # any non-Replicate placement that exposes a `dim` attribute.
+        placements = [
+            (mesh_dim, p)
+            for mesh_dim, p in enumerate(self.placements)
+            if p.is_shard() or (hasattr(p, "dim") and not p.is_replicate())
+        ]
+        if not placements:
+            return source[...].to(device=device, dtype=dtype)  # no sharding → full copy
+
+        source_is_one_expert = tensor_idx is not None and self.param_ndim == len(source_shape) + 1
+        if source_is_one_expert and any(self._norm_dim(p.dim) == 0 for _, p in placements):
+            if not self._owns_expert(tensor_idx):  # Case (b) -> Not owned
+                return None
+            # Case (b) -> Owned, drop expert axis and continue with the generic interval loop
+            placements = [(mesh_dim, p) for mesh_dim, p in placements if self._norm_dim(p.dim) != 0]
+            if not placements:
+                # Expert axis was the only sharding → keep the whole expert tensor.
+                return source[...].to(device=device, dtype=dtype)
+
+        # Example - case (a) full weight
+        #   input  (source_shape=(8, 16), placements=[Shard(0)], world_size=2):
+        #       intervals -> [[(0, 8)], [(0, 16)]]         # whole range on every source dim
+        #   output:
+        #       rank 0: intervals -> [[(0, 4)], [(0, 16)]]  # → source[0:4, 0:16]
+        #       rank 1: intervals -> [[(4, 8)], [(0, 16)]]  # → source[4:8, 0:16]
+        intervals: list[list[tuple[int, int]]] = [[(0, size)] for size in source_shape]
+        for mesh_dim, placement in placements:
+            source_dim = self._param_dim_to_source_dim(placement.dim, source_shape)
+            sub_mesh = self._get_sub_mesh(mesh_dim)
+            rank, world_size = sub_mesh.get_local_rank(), sub_mesh.size()
+
+            is_interleaved = not placement.is_shard() and not source_missing_leading_axis
+            if is_interleaved:
+                intervals[source_dim] = self._strided_intervals(
+                    intervals[source_dim], rank, world_size, placement.split_factor
+                )
+            else:
+                intervals[source_dim] = self._contiguous_intervals(intervals[source_dim], rank, world_size)
+
+        # Read the source with those intervals (concatenating along a multi-interval dim if any).
+        return self._slice_and_cat(source, intervals, device, dtype)
+
+    def _strided_intervals(
+        self, intervals: list[tuple[int, int]], rank: int, world_size: int, split_factor: int
+    ) -> list[tuple[int, int]]:
+        """Split each interval into `split_factor` groups, then shard contiguously within each group.
+
+        Produces one sub-interval per group (up to `split_factor` disjoint pieces
+        per input interval), matching _StridedShard's packed-axis layout.
+
+        Example:
+            intervals = [(0, 4)], world_size = 2, split_factor = 2
+                group 0 = (0, 2), group 1 = (2, 4).
+                Within each group each rank owns half:
+                    rank 0 → [(0, 1), (2, 3)]    (first half of each group)
+                    rank 1 → [(1, 2), (3, 4)]    (second half of each group)
+        """
+        narrowed = []
+        for start, end in intervals:
+            group_size = math.ceil((end - start) / split_factor)
+            for group_idx in range(split_factor):
+                group_start = start + group_idx * group_size
+                group_end = min(group_start + group_size, end)
+                if group_end <= group_start:
+                    continue
+                size, offset = Shard.local_shard_size_and_offset(group_end - group_start, world_size, rank)
+                if size > 0:
+                    narrowed.append((group_start + offset, group_start + offset + size))
+        return narrowed
+
+    def _contiguous_intervals(
+        self, intervals: list[tuple[int, int]], rank: int, world_size: int
+    ) -> list[tuple[int, int]]:
+        """Shard semantics: treat `intervals` as one flat logical sequence and take this rank's contiguous chunk of it.
+
+        Examples:
+            Single interval, plain split:
+                intervals = [(0, 8)], world_size = 2
+                    rank 0 → [(0, 4)]
+                    rank 1 → [(4, 8)]
+
+            Multiple intervals from a prior _StridedShard, chunk stays
+            inside one input interval:
+                intervals = [(0, 1), (2, 3)], world_size = 2
+                    flat view = [row 0, row 2], rank 0 owns first half
+                    rank 0 → [(0, 1)]    (row 0 only)
+                    rank 1 → [(2, 3)]    (row 2 only)
+        """
+        total = sum(end - start for start, end in intervals)
+        my_size, my_offset = Shard.local_shard_size_and_offset(total, world_size, rank)
+        if my_size == 0:
+            return []
+
+        out: list[tuple[int, int]] = []
+        flat_pos = 0
+        slice_end = my_offset + my_size
+        for start, end in intervals:
+            length = end - start
+            interval_end_flat = flat_pos + length
+            if interval_end_flat <= my_offset:  # entirely before my slice
+                flat_pos = interval_end_flat
+                continue
+            if flat_pos >= slice_end:  # entirely after my slice
+                break
+            sub_start = max(0, my_offset - flat_pos)
+            sub_end = min(length, slice_end - flat_pos)
+            out.append((start + sub_start, start + sub_end))
+            flat_pos = interval_end_flat
+        return out
+
+    def _slice_and_cat(self, source, intervals, device, dtype):
+        """Read `source` with per-source-dim intervals; concat along the sole multi-interval dim if any.
+
+        Each entry of ``intervals`` holds the (start, end) pieces this rank
+        owns on that source dim. At most one dim may have more than one
+        piece (from _StridedShard); two such dims would require a 2D outer
+        product of reads and are rejected.
+
+        Examples:
+            1) Single interval per dim — one contiguous read:
+                source shape = [8, 4]
+                intervals = [[(0, 4)], [(0, 4)]]
+                    → source[0:4, 0:4]
+
+            2) Multi-interval on one dim — read each piece, concat on that dim:
+                source shape = [8, 4]
+                intervals = [[(0, 2), (4, 6)], [(0, 4)]]
+                    → cat([source[0:2, 0:4], source[4:6, 0:4]], dim=0)
+
+            3) Multi-interval on two dims — rejected:
+                intervals = [[(0, 2), (4, 6)], [(0, 1), (2, 3)]]
+                    → ValueError (would require a 2D outer product of reads)
+        """
+        multi_interval_dim: int | None = None
+        slices: list[slice] = []
+        for source_dim, pieces in enumerate(intervals):
+            if len(pieces) == 1:
+                start, end = pieces[0]
+                slices.append(slice(start, end))
+                continue
+            if multi_interval_dim is not None:
+                raise ValueError("Shard-on-read only supports disjoint ranges on a single checkpoint dimension.")
+            multi_interval_dim = source_dim
+            slices.append(slice(None))  # placeholder, filled per-piece below
+
+        # Fast path: every dim is one contiguous interval, read in a single slice.
+        if multi_interval_dim is None:
+            return source[tuple(slices)].to(device=device, dtype=dtype)
+
+        # Multi-interval dim: read each piece separately, then concatenate.
+        pieces_read = []
+        for start, end in intervals[multi_interval_dim]:
+            piece_slices = list(slices)
+            piece_slices[multi_interval_dim] = slice(start, end)
+            pieces_read.append(source[tuple(piece_slices)])
+        return torch.cat(pieces_read, dim=multi_interval_dim).to(device=device, dtype=dtype)
+
+    def _owns_expert(self, expert_idx: int) -> bool:
+        """True when this rank's shard of the expert axis (param dim 0) contains expert_idx."""
+        _, offsets = compute_local_shape_and_global_offset(
+            torch.Size(self.param_shape), self.device_mesh, self.placements
+        )
+        first_owned_expert = offsets[0]
+        return first_owned_expert <= expert_idx < first_owned_expert + self.local_shape[0]
+
+    def _get_sub_mesh(self, mesh_dim: int):
+        if self.device_mesh.ndim > 1:
+            return self.device_mesh[self.device_mesh.mesh_dim_names[mesh_dim]]
+        return self.device_mesh
+
+    def _norm_dim(self, dim: int) -> int:
+        return dim if dim >= 0 else self.param_ndim + dim
+
+    def _param_dim_to_source_dim(self, placement_dim: int, source_shape) -> int:
+        """Map a placement's param dim onto the corresponding source-tensor dim.
+
+        When the source has fewer dims than the param (expert or pre-pack
+        source), leading axes are absent: any placement dim past the missing
+        prefix shifts down by the difference.
+
+        Examples:
+            1) No missing dims (common case) — source and param align, no shift:
+                param shape = [out, in], source shape = [out, in]
+                    placement_dim = 1 → source_dim = 1
+
+            2) Stacked experts — source is one expert (missing `num_experts` axis):
+                param shape = [8, 4096, 2048], source shape = [4096, 2048]
+                missing_leading_dims = 1
+                    placement_dim = 1 (out) → source_dim = 0
+                    placement_dim = 2 (in)  → source_dim = 1
+
+            3) Packed QKV — source is one of Q/K/V (missing pack axis):
+                param shape = [3, 4096, 4096], source shape = [4096, 4096]
+                missing_leading_dims = 1
+                    placement_dim = 1 → source_dim = 0
+
+            4) Two missing leading dims (stacked experts + packed QKV):
+                param shape = [8, 3, 4096, 4096], source shape = [4096, 4096]
+                missing_leading_dims = 2
+                    placement_dim = 3 → source_dim = 1
+        """
+        dim = self._norm_dim(placement_dim)
+        missing_leading_dims = self.param_ndim - len(source_shape)
+        if missing_leading_dims > 0 and dim >= missing_leading_dims:
+            dim -= missing_leading_dims
+        return dim
 
 
 def dot_natural_key(s: str):
@@ -900,7 +1188,6 @@ def set_param_for_module(
     target_name: str,
     param_value: torch.Tensor,
     loading_info: LoadStateDictInfo,
-    distributed_operation: TensorParallelLayer | None,
     hf_quantizer: HfQuantizer,
 ):
     module_path, _, param_name = target_name.rpartition(".")
@@ -915,27 +1202,50 @@ def set_param_for_module(
     if ref is None:
         loading_info.unexpected_keys.add(target_name)
     else:
-        if not isinstance(param_value, torch.nn.Parameter):
+        if not isinstance(param_value, torch.nn.Parameter) and not isinstance(ref, DTensor):
             if param_name not in module_obj._buffers:
                 param_value = torch.nn.Parameter(param_value, requires_grad=param_value.is_floating_point())
 
         # Remove from missing keys (it's either mismatched, or all good)
         loading_info.missing_keys.discard(target_name)
 
-        # Determine expected shape: for TP, use sharded shape; otherwise, use full shape
-        if distributed_operation is not None:
-            expected_shape = torch.Size(distributed_operation.get_expected_sharded_shape(ref.shape))
+        if isinstance(ref, DTensor):
+            local_shape, global_offset = compute_local_shape_and_global_offset(
+                ref.shape, ref.device_mesh, ref.placements
+            )
+            expected_shape = torch.Size(local_shape)
         else:
             expected_shape = ref.shape
+
+        # When a WeightConverter produces the full global tensor, slice it to the local DTensor shard.
+        if isinstance(ref, DTensor) and param_value.shape == ref.shape and param_value.shape != expected_shape:
+            slices = [slice(global_offset[d], global_offset[d] + local_shape[d]) for d in range(param_value.ndim)]
+            param_value = param_value[tuple(slices)].contiguous()
 
         if ref is not None and param_value.shape != expected_shape and hf_quantizer is None:
             loading_info.mismatched_keys.add((target_name, param_value.shape, expected_shape))
         else:
-            # super important otherwise _init_weight will re-init the param
-            param_value._is_hf_initialized = True
-            setattr(module_obj, param_name, param_value)
-            if distributed_operation is not None:
-                distributed_operation.update_module_attributes(module_obj)
+            if isinstance(ref, DTensor):
+                local_param = param_value.detach() if isinstance(param_value, torch.nn.Parameter) else param_value
+                fsdp_param = DTensor.from_local(
+                    local_param.contiguous(),
+                    ref.device_mesh,
+                    ref.placements,
+                    run_check=False,
+                    shape=ref.shape,
+                    stride=tuple(ref.stride()),
+                )
+                with torch.no_grad():
+                    if ref.is_meta:
+                        fsdp_param = torch.nn.Parameter(fsdp_param, requires_grad=ref.requires_grad)
+                        torch.utils.swap_tensors(ref, fsdp_param)
+                    else:
+                        ref.copy_(fsdp_param)
+                ref._is_hf_initialized = True
+            else:
+                # super important otherwise _init_weight will re-init the param
+                param_value._is_hf_initialized = True
+                setattr(module_obj, param_name, param_value)
 
 
 def offload_and_maybe_resave_param(
@@ -1000,6 +1310,30 @@ def rename_source_key(
             renamed_key = f"{prefix}.{renamed_key}"
 
     return renamed_key, source_pattern
+
+
+def concretize_target_patterns(
+    converter: WeightConverter,
+    source_key: str,
+    source_pattern: str,
+    prefix: str | None,
+    meta_state_dict: dict | None,
+) -> WeightConverter:
+    concrete_targets = []
+    for target_pattern in converter.target_patterns:
+        concrete_target = resolve_target_wildcards(source_pattern, target_pattern, source_key)
+        if prefix is not None and meta_state_dict is not None:
+            if (
+                concrete_target.startswith(prefix)
+                and meta_state_dict.get(re.sub(f"^{prefix}.", "", concrete_target, count=1)) is not None
+            ):
+                concrete_target = re.sub(f"^{prefix}.", "", concrete_target, count=1)
+            elif meta_state_dict.get(f"{prefix}.{concrete_target}") is not None:
+                concrete_target = f"{prefix}.{concrete_target}"
+        concrete_targets.append(concrete_target)
+
+    object.__setattr__(converter, "target_patterns", concrete_targets)
+    return converter
 
 
 def convert_and_load_state_dict_in_model(
@@ -1097,10 +1431,21 @@ def convert_and_load_state_dict_in_model(
     """
     prefix = model.base_model_prefix
     tp_plan = tp_plan or {}
-    device_map = load_config.device_map or {"": "cpu"}
     hf_quantizer = load_config.hf_quantizer
     dtype = load_config.dtype
     device_mesh = load_config.device_mesh
+
+    if load_config.device_map is not None:
+        device_map = load_config.device_map
+    elif device_mesh is not None:
+        if device_mesh.device_type == "cpu":
+            device_map = {"": torch.device("cpu")}
+        else:
+            device_map = {
+                "": torch.device(device_mesh.device_type, getattr(torch, device_mesh.device_type).current_device())
+            }
+    else:
+        device_map = {"": "cpu"}
     disk_offload_folder = load_config.disk_offload_folder
     offload_buffers = load_config.offload_buffers
     dtype_plan = load_config.dtype_plan or {}
@@ -1135,10 +1480,6 @@ def convert_and_load_state_dict_in_model(
     converters = [entry for entry in weight_mapping if isinstance(entry, WeightConverter)]
     param_name_to_load: dict[str, WeightRenaming | WeightConverter] = {}
 
-    # build '(?P<g0>.*.*\\.block_sparse_moe\\..*)' and group to source {'g0': '*.block_sparse_moe.'}
-    # and target to source {'g0': '*.mlp.'}. This allows us to quickly find which pattern matched.
-    if tp_plan != {}:
-        tp_plan_alt, tp_plan_by_group_name, _ = build_glob_alternation(list(tp_plan.keys()))
     if dtype_plan != {}:
         dtype_policy_alt, dtype_policy_by_group_name, _ = build_glob_alternation(list(dtype_plan.keys()))
 
@@ -1156,10 +1497,25 @@ def convert_and_load_state_dict_in_model(
 
         # 2. finally, collect the tensor into the proper converter
         if renamed_key in meta_model_state_dict:
-            empty_param = meta_model_state_dict.get(renamed_key)
+            empty_param = meta_model_state_dict[renamed_key]
+            try:
+                empty_param = model.get_parameter_or_buffer(renamed_key)
+            except (AttributeError, KeyError):
+                if getattr(model, "_is_fsdp_managed_module", False):
+                    raise RuntimeError(
+                        f"FSDP shard-on-read requires the live parameter for {renamed_key!r}, "
+                        f"but get_parameter_or_buffer() failed."
+                    )
             # If we enter here, we have a WeightConverter operation to perform
             if source_pattern is not None:
                 new_converter = deepcopy(pattern_to_converter[source_pattern])
+                new_converter = concretize_target_patterns(
+                    new_converter,
+                    original_key,
+                    source_pattern,
+                    prefix,
+                    meta_model_state_dict,
+                )
                 # each target key gets its own converter instance
                 mapping = param_name_to_load.setdefault(renamed_key, new_converter)
             # Otherwise, only potential renaming
@@ -1200,32 +1556,23 @@ def convert_and_load_state_dict_in_model(
             elif empty_param is not None and empty_param.dtype != _dtype:
                 _dtype = empty_param.dtype  # usually correct when initializing
 
-            # 4. Handle TP sharding or device_map placement
-            future_or_tensor = None
-            if device_mesh and tp_plan:
-                if matched_tp_pattern := tp_plan_alt.search(renamed_key):
-                    matched_tp_pattern = tp_plan_by_group_name[matched_tp_pattern.lastgroup]
-                    if getattr(mapping, "distributed_operation", None) is None:
-                        tp_layer = ALL_PARALLEL_STYLES[model.tp_plan[matched_tp_pattern]].__class__
-                        mapping.distributed_operation = tp_layer(
-                            device_mesh=device_mesh, rank=device_mesh.get_local_rank(), empty_param=empty_param.clone()
-                        )
-                    shard_index = (
-                        len(mapping.collected_tensors.get(source_pattern, []))
-                        if isinstance(mapping, WeightConverter) and isinstance(mapping.operations[0], MergeModulelist)
-                        else None
-                    )
-                    future_or_tensor = spawn_tp_materialize(
-                        thread_pool,
-                        tensor,
-                        mapping.distributed_operation,
-                        shard_index,
-                        device_map[""],
-                        _dtype,
-                    )
-
-            if future_or_tensor is None:
-                param_device = get_device(device_map, renamed_key, valid_torch_device=True)
+            # 4. Materialize tensor — shard-on-read for DTensor params, plain copy otherwise
+            param_device = get_device(device_map, renamed_key, valid_torch_device=True)
+            if isinstance(empty_param, DTensor):
+                tensor_idx = (
+                    len(mapping.collected_tensors.get(source_pattern, []))
+                    if isinstance(mapping, WeightConverter) and isinstance(mapping.operations[0], MergeModulelist)
+                    else None
+                )
+                future_or_tensor = spawn_materialize(
+                    thread_pool,
+                    tensor,
+                    param_device,
+                    _dtype,
+                    sharding_op=DtensorShardOperation(empty_param),
+                    tensor_idx=tensor_idx,
+                )
+            else:
                 future_or_tensor = spawn_materialize(thread_pool, tensor, param_device, _dtype)
 
             mapping.add_tensor(renamed_key, original_key, source_pattern, future_or_tensor)
@@ -1255,14 +1602,7 @@ def convert_and_load_state_dict_in_model(
                             target_name, param, loading_info, disk_offload_folder, disk_offload_index, mapping
                         )
                     else:
-                        set_param_for_module(
-                            model,
-                            target_name,
-                            param,
-                            loading_info,
-                            mapping.distributed_operation,
-                            hf_quantizer,
-                        )
+                        set_param_for_module(model, target_name, param, loading_info, hf_quantizer)
 
                 # Cleanup all the tensors that were gathered before next iteration
                 del realized_value
